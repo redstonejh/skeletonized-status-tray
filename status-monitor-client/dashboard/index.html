@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Status Monitor Dashboard Placeholder</title>
+  </head>
+  <body>
+    <main>
+      <h1>Status Monitor Dashboard Placeholder</h1>
+      <pre id="output">Loading...</pre>
+    </main>
+
+    <script>
+      const output = document.getElementById('output');
+      const state = {
+        initialStatus: null,
+        history: null,
+        liveStatus: null,
+        connection: null,
+      };
+
+      function render() {
+        output.textContent = JSON.stringify(state, null, 2);
+      }
+
+      async function boot() {
+        if (!window.dashboard) {
+          output.textContent = 'window.dashboard preload bridge is unavailable';
+          return;
+        }
+
+        state.initialStatus = await window.dashboard.getStatus();
+        state.history = await window.dashboard.getHistory(5);
+        render();
+
+        window.dashboard.onStatus((payload) => {
+          state.liveStatus = payload;
+          render();
+        });
+
+        window.dashboard.onConnection((connectionState) => {
+          state.connection = connectionState;
+          render();
+        });
+      }
+
+      boot().catch((err) => {
+        output.textContent = err && err.stack ? err.stack : String(err);
+      });
+    </script>
+  </body>
+</html>

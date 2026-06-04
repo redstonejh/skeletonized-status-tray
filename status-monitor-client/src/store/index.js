@@ -7,6 +7,7 @@ export const useStatusStore = create((set) => ({
   lastSuccess: null,      // ISO string
   checkedAt: null,        // ISO string
   connectionState: 'grey', // 'grey' | 'live' | 'black'
+  popoverMode: 'peek',     // 'peek' | 'expanded'
 
   setStatus: (payload) => set({
     status:      payload.status,
@@ -17,6 +18,7 @@ export const useStatusStore = create((set) => ({
   }),
 
   setConnectionState: (connectionState) => set({ connectionState }),
+  setPopoverMode: (popoverMode) => set({ popoverMode }),
 }));
 
 export const useSettingsStore = create((set) => ({

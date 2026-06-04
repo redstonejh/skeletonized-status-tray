@@ -6,6 +6,7 @@ module.exports = {
     name: 'StatusMonitorClient',
     appId: 'com.status-monitor.client',
     asar: true,
+    extraResource: ['dashboard'],
   },
   rebuildConfig: {},
   makers: [
@@ -31,6 +32,7 @@ module.exports = {
         build: [
           { entry: 'electron/main.js',    config: 'vite.main.config.js',    target: 'main' },
           { entry: 'electron/preload.js', config: 'vite.preload.config.js', target: 'preload' },
+          { entry: 'electron/dashboard-preload.js', config: 'vite.preload.config.js', target: 'preload' },
           { entry: 'electron/icons.js',   config: 'vite.main.config.js',    target: 'main' },
         ],
         renderer: [

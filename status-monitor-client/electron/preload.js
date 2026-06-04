@@ -17,4 +17,17 @@ contextBridge.exposeInMainWorld('electron', {
 
   // Open external links in the default browser
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+
+  // Open the expanded dashboard window owned by the main process
+  openDashboard: () => ipcRenderer.invoke('dashboard:open'),
+
+  resizeContent: (size) => ipcRenderer.invoke('window:resize-content', size),
+  pointerEntered: () => ipcRenderer.invoke('window:pointer-enter'),
+  pointerLeft: () => ipcRenderer.invoke('window:pointer-leave'),
+  rendererReady: () => ipcRenderer.invoke('window:renderer-ready'),
+  pinPopover: () => ipcRenderer.invoke('window:pin'),
+  refreshStatus: () => ipcRenderer.invoke('window:refresh-status'),
+  hidePopover: () => ipcRenderer.invoke('window:hide-popover'),
+  onPopoverMode: (cb) => ipcRenderer.on('window:mode', (_e, mode) => cb(mode)),
+  onAnchorEdge: (cb) => ipcRenderer.on('window:anchor-edge', (_e, edge) => cb(edge)),
 });

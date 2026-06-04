@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Tray, Menu, ipcMain, shell, Notification } from 'electron';
+import { app, BrowserWindow, Tray, Menu, ipcMain, shell, Notification, screen } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import mqtt from 'mqtt';
@@ -40,14 +40,33 @@ function saveSettings(settings) {
 
 let tray = null;
 let mainWindow = null;
+let dashboardWindow = null;
 let mqttClient = null;
 let currentStatus = null;        // most recent status payload
 let currentConnectionState = 'grey'; // 'grey' | 'live' | 'black'
 let lastCheckedAt = null;        // payload.checkedAt from most recent message
 let settings = loadSettings();
 let isQuitting = false;
+let popoverMode = 'peek';        // 'peek' | 'expanded'
+let popoverPinned = false;
+let pointerInPopover = false;
+let pointerInTray = false;
+let hideTimer = null;
+let popoverReady = false;
+let pendingPopover = null;
+let lastAnchorEdge = 'bottom';   // 'top' means grow down; 'bottom' means grow up
+let capturedAnchorPoint = null;
 
 const STALE_MS = 24 * 60 * 60 * 1000; // 24 hours
+const DEFAULT_API_PORT = 3847;
+const POPOVER_WIDTH = 256;
+const POPOVER_PEEK_HEIGHT = 96;
+const POPOVER_EXPANDED_HEIGHT = 288;
+const POPOVER_INITIAL_HEIGHT = POPOVER_PEEK_HEIGHT;
+const POPOVER_MIN_HEIGHT = 80;
+const POPOVER_HIDE_GRACE_MS = 250;
+const POPOVER_ANCHOR_GAP = 6;
+const SUPPORTS_TRAY_HOVER = process.platform !== 'linux';
 
 // ─── MQTT ──────────────────────────────────────────────────────────────────────
 
@@ -60,6 +79,13 @@ function setConnectionState(state) {
   currentConnectionState = state;
   broadcastConnectionState(state);
   if (state === 'black') updateTray('black');
+}
+
+function statusSnapshot() {
+  return {
+    status: currentStatus,
+    connectionState: currentConnectionState,
+  };
 }
 
 function connectMqtt() {
@@ -164,7 +190,7 @@ function buildContextMenu(status) {
     { label: 'Status Monitor', enabled: false },
     { label: `Status: ${statusLabel(status)}`, enabled: false },
     { type: 'separator' },
-    { label: 'Open Details', click: () => showWindow() },
+    { label: 'Open Details', click: () => showExpandedWindow(true) },
     { type: 'separator' },
     { label: 'Quit', click: () => app.quit() },
   ]);
@@ -173,7 +199,7 @@ function buildContextMenu(status) {
 function updateTray(status) {
   if (!tray) return;
   tray.setImage(icons[status] || icons.grey);
-  tray.setToolTip(`Status Monitor - ${statusLabel(status)}`);
+  tray.setToolTip('');
   // Context menu is popped up manually on right-click (see tray 'right-click'
   // handler) so that LEFT click is reserved for the popover toggle.
 }
@@ -181,12 +207,15 @@ function updateTray(status) {
 // ─── Main window ──────────────────────────────────────────────────────────────
 
 function createWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
+
   // Base options shared across platforms.
   const opts = {
-    width: 340,
-    height: 560,
+    width: POPOVER_WIDTH,
+    height: POPOVER_INITIAL_HEIGHT,
     resizable: false,
     skipTaskbar: true,
+    alwaysOnTop: true,
     show: false,
     frame: false,            // frameless — no OS title bar / chrome
     transparent: true,       // per-pixel transparency — only the CSS .panel paints
@@ -225,6 +254,10 @@ function createWindow() {
   }
 
   mainWindow = new BrowserWindow(opts);
+  mainWindow.setAlwaysOnTop(true, 'screen-saver');
+  mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  mainWindow.setIgnoreMouseEvents(false);
+  mainWindow.setContentSize(POPOVER_WIDTH, POPOVER_PEEK_HEIGHT);
 
   if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
     mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
@@ -237,41 +270,360 @@ function createWindow() {
   mainWindow.on('close', (e) => {
     if (isQuitting) return;
     e.preventDefault();
-    mainWindow.hide();
+    hidePopover();
   });
 
   mainWindow.on('blur', () => {
-    if (!mainWindow.webContents.isDevToolsOpened()) {
-      mainWindow.hide();
+    if (mainWindow.webContents.isDevToolsOpened()) return;
+    if (popoverPinned) {
+      hidePopover();
+      return;
     }
+    if (!popoverPinned && !pointerInPopover && !pointerInTray) schedulePeekHide();
   });
+
+  mainWindow.on('hide', () => {
+    resetToHoverBaseline();
+  });
+
+  mainWindow.webContents.once('did-finish-load', () => {
+    sendPopoverMode();
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow.setContentSize(POPOVER_WIDTH, POPOVER_PEEK_HEIGHT);
+    positionWindow();
+  });
+
+  return mainWindow;
 }
 
-function showWindow() {
-  if (!mainWindow) createWindow();
+function cancelHideTimer() {
+  if (!hideTimer) return;
+  clearTimeout(hideTimer);
+  hideTimer = null;
+}
 
-  const trayBounds = tray.getBounds();
-  const windowBounds = mainWindow.getBounds();
-  const x = Math.round(trayBounds.x + trayBounds.width / 2 - windowBounds.width / 2);
-  const y = trayBounds.y > 400
-    ? trayBounds.y - windowBounds.height - 4
-    : trayBounds.y + trayBounds.height + 4;
+function resetToHoverBaseline() {
+  cancelHideTimer();
+  popoverPinned = false;
+  pointerInPopover = false;
+  pointerInTray = false;
+  pendingPopover = null;
+  capturedAnchorPoint = null;
+  popoverMode = 'peek';
+  lastAnchorEdge = 'bottom';
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setIgnoreMouseEvents(false);
+    applyPopoverBounds(POPOVER_PEEK_HEIGHT, false);
+    sendAnchorEdge();
+    sendPopoverMode();
+  }
+}
 
-  mainWindow.setPosition(x, y);
-  mainWindow.show();
+function hidePopover() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.hide();
+  }
+  resetToHoverBaseline();
+}
+
+function schedulePeekHide() {
+  cancelHideTimer();
+  hideTimer = setTimeout(() => {
+    hideTimer = null;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (isCursorInPopover()) return;
+    if (popoverPinned || pointerInPopover || pointerInTray) return;
+    hidePopover();
+  }, POPOVER_HIDE_GRACE_MS);
+}
+
+function sendPopoverMode() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('window:mode', popoverMode);
+}
+
+function sendAnchorEdge() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('window:anchor-edge', lastAnchorEdge);
+}
+
+function targetHeightForMode(mode) {
+  return mode === 'expanded' ? POPOVER_EXPANDED_HEIGHT : POPOVER_PEEK_HEIGHT;
+}
+
+function boundsForHeight(height, pinned = popoverPinned) {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  const current = mainWindow.getBounds();
+  const width = POPOVER_WIDTH;
+
+  if (pinned) {
+    const display = screen.getDisplayMatching(current);
+    const workArea = display.workArea;
+    const x = Math.round(Math.min(
+      Math.max(current.x, workArea.x),
+      workArea.x + workArea.width - width
+    ));
+    const y = lastAnchorEdge === 'bottom'
+      ? current.y + current.height - height
+      : current.y;
+    const clampedY = Math.round(Math.min(
+      Math.max(y, workArea.y),
+      workArea.y + workArea.height - height
+    ));
+    return { x, y: clampedY, width, height };
+  }
+
+  return boundsForTrayAnchor(height);
+}
+
+function applyPopoverBounds(targetHeight, pinned = popoverPinned) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const bounds = boundsForHeight(targetHeight, pinned);
+  if (bounds) mainWindow.setBounds(bounds);
+}
+
+function applyPopoverSize(mode) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  applyPopoverBounds(targetHeightForMode(mode));
+}
+
+function setPopoverMode(mode) {
+  popoverMode = mode;
+  applyPopoverSize(mode);
+  sendAnchorEdge();
+  sendPopoverMode();
+}
+
+function pinPopover() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  cancelHideTimer();
+  pendingPopover = null;
+  pointerInPopover = true;
+  popoverPinned = true;
+  mainWindow.setIgnoreMouseEvents(false);
+  if (popoverMode === 'peek') setPopoverMode('expanded');
+  if (!mainWindow.isVisible()) mainWindow.show();
   mainWindow.focus();
 }
 
-function broadcastToRenderer(payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('mqtt:status', payload);
+function trayBoundsAreUsable(trayBounds, cursorPoint) {
+  if (!trayBounds || trayBounds.width <= 2 || trayBounds.height <= 2) return false;
+  const trayCenter = {
+    x: trayBounds.x + trayBounds.width / 2,
+    y: trayBounds.y + trayBounds.height / 2,
+  };
+  const distance = Math.hypot(trayCenter.x - cursorPoint.x, trayCenter.y - cursorPoint.y);
+  return distance <= 180;
+}
+
+function capturePopoverAnchor() {
+  const trayBounds = tray.getBounds();
+  const cursorPoint = screen.getCursorScreenPoint();
+  const hasUsableTrayBounds = trayBoundsAreUsable(trayBounds, cursorPoint);
+  capturedAnchorPoint = hasUsableTrayBounds
+    ? {
+        x: trayBounds.x + trayBounds.width / 2,
+        y: trayBounds.y,
+      }
+    : cursorPoint;
+  return capturedAnchorPoint;
+}
+
+function popoverAnchor() {
+  const anchorPoint = capturedAnchorPoint || capturePopoverAnchor();
+  const display = screen.getDisplayNearestPoint(anchorPoint);
+  return { anchorPoint, display };
+}
+
+function isCursorInPopover(padding = 8) {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  const cursor = screen.getCursorScreenPoint();
+  const bounds = mainWindow.getBounds();
+  return cursor.x >= bounds.x - padding
+    && cursor.x <= bounds.x + bounds.width + padding
+    && cursor.y >= bounds.y - padding
+    && cursor.y <= bounds.y + bounds.height + padding;
+}
+
+function maxPopoverHeight() {
+  const { display } = popoverAnchor();
+  return Math.max(POPOVER_MIN_HEIGHT, display.workArea.height - 4);
+}
+
+function boundsForTrayAnchor(height = null) {
+  if (!tray || !mainWindow || mainWindow.isDestroyed()) return;
+
+  const windowBounds = mainWindow.getBounds();
+  const { anchorPoint, display } = popoverAnchor();
+  const workArea = display.workArea;
+  const width = POPOVER_WIDTH;
+  const targetHeight = height ?? windowBounds.height;
+  let x = anchorPoint.x - width / 2;
+  let y = anchorPoint.y - targetHeight - POPOVER_ANCHOR_GAP;
+  const anchorNearTop = anchorPoint.y < workArea.y + workArea.height / 2;
+
+  if (anchorNearTop) {
+    lastAnchorEdge = 'top';
+    y = anchorPoint.y + POPOVER_ANCHOR_GAP;
+  } else {
+    lastAnchorEdge = 'bottom';
+  }
+
+  x = Math.round(Math.min(Math.max(x, workArea.x), workArea.x + workArea.width - width));
+  y = Math.round(Math.min(Math.max(y, workArea.y), workArea.y + workArea.height - targetHeight));
+
+  return { x, y, width, height: targetHeight };
+}
+
+function positionWindow() {
+  const bounds = boundsForTrayAnchor();
+  if (bounds) mainWindow.setBounds(bounds);
+}
+
+function showPopover(mode, focus, pinned = false) {
+  if (!mainWindow) createWindow();
+
+  cancelHideTimer();
+  if (!mainWindow.isVisible() && !pinned) {
+    popoverPinned = false;
+    pointerInPopover = false;
+    pendingPopover = null;
+    capturePopoverAnchor();
+  }
+  const wasVisible = mainWindow.isVisible();
+  popoverPinned = pinned && wasVisible;
+  setPopoverMode(mode);
+  popoverPinned = pinned;
+  positionWindow();
+
+  if (!popoverReady) {
+    pendingPopover = { mode, focus, pinned };
+    return;
+  }
+
+  if (focus) {
+    mainWindow.setAlwaysOnTop(true, 'screen-saver');
+    mainWindow.show();
+    mainWindow.moveTop();
+    mainWindow.focus();
+  } else {
+    mainWindow.setIgnoreMouseEvents(false);
+    mainWindow.setAlwaysOnTop(true, 'screen-saver');
+    mainWindow.showInactive();
+    mainWindow.moveTop();
   }
 }
 
-function broadcastConnectionState(state) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('mqtt:connection', state);
+function flushPendingPopover() {
+  if (!pendingPopover || !mainWindow || mainWindow.isDestroyed()) return;
+  const { mode, focus, pinned } = pendingPopover;
+  pendingPopover = null;
+  popoverPinned = pinned;
+  setPopoverMode(mode);
+  positionWindow();
+  if (focus) {
+    mainWindow.setAlwaysOnTop(true, 'screen-saver');
+    mainWindow.show();
+    mainWindow.moveTop();
+    mainWindow.focus();
+  } else {
+    mainWindow.setIgnoreMouseEvents(false);
+    mainWindow.setAlwaysOnTop(true, 'screen-saver');
+    mainWindow.showInactive();
+    mainWindow.moveTop();
   }
+}
+
+function showPeekWindow() {
+  pointerInPopover = false;
+  popoverPinned = false;
+  capturePopoverAnchor();
+  showPopover('peek', false, false);
+}
+
+function showExpandedWindow(pinned = false) {
+  pointerInPopover = false;
+  showPopover('expanded', pinned, pinned);
+}
+
+// ─── Dashboard window ───────────────────────────────────────────────────────
+
+function dashboardIndexPath() {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'dashboard', 'index.html');
+  }
+
+  const candidates = [
+    path.join(app.getAppPath(), 'dashboard', 'index.html'),
+    path.join(process.cwd(), 'dashboard', 'index.html'),
+    path.join(__dirname, '..', '..', 'dashboard', 'index.html'),
+  ];
+
+  return candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0];
+}
+
+function createDashboardWindow() {
+  if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+    dashboardWindow.show();
+    dashboardWindow.focus();
+    return dashboardWindow;
+  }
+
+  dashboardWindow = new BrowserWindow({
+    width: 960,
+    height: 640,
+    minWidth: 720,
+    minHeight: 480,
+    show: false,
+    frame: true,
+    backgroundColor: '#111318',
+    webPreferences: {
+      preload: path.join(__dirname, 'dashboard-preload.js'),
+      nodeIntegration: false,
+      contextIsolation: true,
+    },
+  });
+
+  dashboardWindow.loadFile(dashboardIndexPath());
+
+  dashboardWindow.once('ready-to-show', () => {
+    if (!dashboardWindow || dashboardWindow.isDestroyed()) return;
+    dashboardWindow.show();
+    dashboardWindow.focus();
+  });
+
+  dashboardWindow.webContents.once('did-finish-load', () => {
+    if (!dashboardWindow || dashboardWindow.isDestroyed()) return;
+    dashboardWindow.webContents.send('mqtt:connection', currentConnectionState);
+    if (currentStatus) dashboardWindow.webContents.send('mqtt:status', currentStatus);
+  });
+
+  dashboardWindow.on('closed', () => {
+    dashboardWindow = null;
+  });
+
+  return dashboardWindow;
+}
+
+function openDashboardWindow() {
+  const window = createDashboardWindow();
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
+
+function openRendererWindows() {
+  return [mainWindow, dashboardWindow].filter((win) => win && !win.isDestroyed());
+}
+
+function broadcastToRenderer(payload) {
+  openRendererWindows().forEach((win) => win.webContents.send('mqtt:status', payload));
+}
+
+function broadcastConnectionState(state) {
+  openRendererWindows().forEach((win) => win.webContents.send('mqtt:connection', state));
 }
 
 // ─── Notifications ────────────────────────────────────────────────────────────
@@ -293,15 +645,32 @@ app.whenReady().then(() => {
 
   tray = new Tray(icons.grey);
   updateTray('grey');
+  createWindow();
 
   // LEFT click toggles the popover near the tray icon.
   tray.on('click', () => {
-    if (mainWindow && mainWindow.isVisible()) {
-      mainWindow.hide();
+    if (mainWindow && mainWindow.isVisible() && popoverPinned) {
+      hidePopover();
     } else {
-      showWindow();
+      showExpandedWindow(true);
     }
   });
+
+  if (SUPPORTS_TRAY_HOVER) {
+    // macOS and Windows expose tray hover. Windows can be unreliable when the
+    // icon lives in the overflow flyout instead of the visible taskbar.
+    tray.on('mouse-enter', () => {
+      pointerInTray = true;
+      if (!mainWindow || !mainWindow.isVisible() || !popoverPinned) {
+        showPeekWindow();
+      }
+    });
+
+    tray.on('mouse-leave', () => {
+      pointerInTray = false;
+      if (!popoverPinned && !pointerInPopover) schedulePeekHide();
+    });
+  }
 
   // RIGHT click shows the show/quit context menu.
   tray.on('right-click', () => {
@@ -325,10 +694,7 @@ app.on('will-quit', () => {
 
 // ─── IPC handlers ─────────────────────────────────────────────────────────────
 
-ipcMain.handle('status:get', () => ({
-  status: currentStatus,
-  connectionState: currentConnectionState,
-}));
+ipcMain.handle('status:get', () => statusSnapshot());
 
 ipcMain.handle('settings:get', () => settings);
 
@@ -352,3 +718,113 @@ ipcMain.handle('settings:save', (_e, newSettings) => {
 });
 
 ipcMain.handle('shell:openExternal', (_e, url) => shell.openExternal(url));
+
+ipcMain.handle('window:resize-content', (e, size = {}) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+  if (e.sender !== mainWindow.webContents) return { ok: false };
+
+  const parsedHeight = Number.parseInt(size.height, 10);
+  const measuredHeight = Number.isFinite(parsedHeight)
+    ? parsedHeight
+    : targetHeightForMode(popoverMode);
+  const targetHeight = targetHeightForMode(popoverMode);
+  const height = popoverMode === 'peek'
+    ? POPOVER_PEEK_HEIGHT
+    : Math.min(Math.max(measuredHeight, targetHeight, POPOVER_MIN_HEIGHT), maxPopoverHeight());
+
+  applyPopoverBounds(height, popoverPinned);
+  return { ok: true, width: POPOVER_WIDTH, height };
+});
+
+ipcMain.handle('window:renderer-ready', (e) => {
+  if (!mainWindow || mainWindow.isDestroyed() || e.sender !== mainWindow.webContents) {
+    return { ok: false };
+  }
+  popoverReady = true;
+  applyPopoverSize(popoverMode);
+  flushPendingPopover();
+  return { ok: true };
+});
+
+ipcMain.handle('window:pin', (e) => {
+  if (!mainWindow || mainWindow.isDestroyed() || e.sender !== mainWindow.webContents) {
+    return { ok: false };
+  }
+  pinPopover();
+  return { ok: true };
+});
+
+ipcMain.handle('window:refresh-status', (e) => {
+  if (!mainWindow || mainWindow.isDestroyed() || e.sender !== mainWindow.webContents) {
+    return { ok: false };
+  }
+  connectMqtt();
+  if (currentStatus) mainWindow.webContents.send('mqtt:status', currentStatus);
+  mainWindow.webContents.send('mqtt:connection', currentConnectionState);
+  return { ok: true, ...statusSnapshot() };
+});
+
+ipcMain.handle('window:hide-popover', (e) => {
+  if (!mainWindow || mainWindow.isDestroyed() || e.sender !== mainWindow.webContents) {
+    return { ok: false };
+  }
+  hidePopover();
+  return { ok: true };
+});
+
+ipcMain.handle('window:pointer-enter', (e) => {
+  if (!mainWindow || mainWindow.isDestroyed() || e.sender !== mainWindow.webContents) {
+    return { ok: false };
+  }
+  pointerInPopover = true;
+  cancelHideTimer();
+  mainWindow.setIgnoreMouseEvents(false);
+  if (!popoverPinned && popoverMode === 'peek') {
+    setPopoverMode('expanded');
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('window:pointer-leave', (e) => {
+  if (!mainWindow || mainWindow.isDestroyed() || e.sender !== mainWindow.webContents) {
+    return { ok: false };
+  }
+  pointerInPopover = false;
+  if (!popoverPinned && !pointerInTray) schedulePeekHide();
+  return { ok: true };
+});
+
+ipcMain.handle('dashboard:open', () => {
+  openDashboardWindow();
+  return { ok: true };
+});
+
+ipcMain.handle('dashboard:close', () => {
+  if (dashboardWindow && !dashboardWindow.isDestroyed()) dashboardWindow.close();
+  return { ok: true };
+});
+
+ipcMain.handle('dashboard:minimize', () => {
+  if (dashboardWindow && !dashboardWindow.isDestroyed()) dashboardWindow.minimize();
+  return { ok: true };
+});
+
+ipcMain.handle('history:get', async (_e, limit = 20) => {
+  const parsedLimit = Number.parseInt(limit, 10);
+  const safeLimit = Number.isFinite(parsedLimit)
+    ? Math.min(Math.max(parsedLimit, 1), 500)
+    : 20;
+  const apiPort = Number.parseInt(settings.apiPort || DEFAULT_API_PORT, 10);
+  const url = `http://${settings.mqttHost}:${apiPort}/api/history?limit=${safeLimit}`;
+
+  try {
+    const response = await fetch(url);
+    const body = await response.json();
+    if (!response.ok) {
+      return { ok: false, error: `HTTP ${response.status}`, response: body };
+    }
+    return body;
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});

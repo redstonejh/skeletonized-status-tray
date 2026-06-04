@@ -41,6 +41,20 @@ function formatDate(isoString) {
   });
 }
 
+function statusTitle(connectionState, status, projectId) {
+  if (connectionState === 'black') return 'No updates';
+  if (!status) return projectId ? 'Connecting...' : 'Not configured';
+  return (STATUS_CONFIG[status] || STATUS_CONFIG.yellow).title;
+}
+
+function statusSubline(connectionState, status, checkedAt, projectId) {
+  if (connectionState === 'black') {
+    return checkedAt ? `Last seen ${formatRelative(checkedAt)}` : 'Broker unreachable';
+  }
+  if (!status) return projectId ? 'Waiting for status' : 'Open settings to begin';
+  return `Checked ${formatRelative(checkedAt)}`;
+}
+
 // ─── Stage chips ──────────────────────────────────────────────────────────────
 // green  → all chips ok (check)
 // yellow → failed chip amber, rest idle
@@ -87,6 +101,34 @@ function NeutralHero({ glyph, title, sub }) {
       </div>
       <div className="htitle">{title}</div>
       <div className="hsub">{sub}</div>
+    </div>
+  );
+}
+
+function PeekPanel() {
+  const { status, checkedAt, connectionState } = useStatusStore();
+  const { projectId } = useSettingsStore();
+  const cfg = status && connectionState === 'live'
+    ? STATUS_CONFIG[status] || STATUS_CONFIG.yellow
+    : null;
+  const accent = cfg ? cfg.accent : 'neutral';
+  const glyph = cfg
+    ? cfg.glyph
+    : connectionState === 'black'
+      ? '⧖'
+      : projectId
+        ? '⋯'
+        : INFO;
+
+  return (
+    <div className="peek-card">
+      <div className={`peek-ring ${accent}`}>
+        <span className={`peek-glyph ${accent}`}>{glyph}</span>
+      </div>
+      <div className="peek-copy">
+        <div className="peek-title">{statusTitle(connectionState, status, projectId)}</div>
+        <div className="peek-sub">{statusSubline(connectionState, status, checkedAt, projectId)}</div>
+      </div>
     </div>
   );
 }
@@ -152,8 +194,12 @@ function BlackPanel({ status, checkedAt }) {
 
 // ─── Main panel ───────────────────────────────────────────────────────────────
 
-export default function StatusPanel() {
+export default function StatusPanel({ mode = 'expanded' }) {
   const { status, stage, detail, lastSuccess, checkedAt, connectionState } = useStatusStore();
+
+  if (mode === 'peek') {
+    return <PeekPanel />;
+  }
 
   if (connectionState === 'black') {
     return <BlackPanel status={status} checkedAt={checkedAt} />;
